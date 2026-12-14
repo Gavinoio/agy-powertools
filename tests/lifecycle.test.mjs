@@ -155,6 +155,42 @@ test('Issue #554: a macOS hook run by the Electron helper sets ELECTRON_RUN_AS_N
   assert.ok(command.startsWith(`ELECTRON_RUN_AS_NODE=1 '${execPath}' `), command);
 });
 
+test('Windows wakeup hook sets ELECTRON_RUN_AS_NODE=1 for Electron and omits it for Node runtimes', async t => {
+  const cleanEnv = { APPDATA: '', USERPROFILE: '' };
+  for (const [label, execPath, expectedPrefix] of [
+    [
+      'Antigravity.exe',
+      'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe',
+      'set "ELECTRON_RUN_AS_NODE=1" && "C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe"'
+    ],
+    [
+      'node.exe',
+      'C:\\Program Files\\nodejs\\node.exe',
+      '"C:\\Program Files\\nodejs\\node.exe"'
+    ],
+    [
+      'agy-node.cmd',
+      'C:\\Users\\Alice\\AppData\\Roaming\\Antigravity\\bin\\agy-node.cmd',
+      '"C:\\Users\\Alice\\AppData\\Roaming\\Antigravity\\bin\\agy-node.cmd"'
+    ],
+    [
+      'percent-escaped path fallback to node',
+      'C:\\Users\\100%\\Antigravity.exe',
+      'node'
+    ]
+  ]) {
+    await t.test(label, async t => {
+      const s = sandbox();
+      t.after(s.clean);
+      await installPlugin({ bundle: original, home: s.home, stop, platform: 'win32', env: cleanEnv, execPath });
+      const config = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+      const { command } = config['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0];
+      const scriptPath = join(s.paths.installed, 'scripts', 'external-worker-hook.mjs');
+      assert.equal(command, `${expectedPrefix} "${scriptPath}"`);
+    });
+  }
+});
+
 test('reinstalling over a legacy unprefixed Electron wakeup hook re-patches hooks.json and preserves custom wrappers', async t => {
   const s = sandbox();
   t.after(s.clean);
@@ -185,24 +221,56 @@ test('reinstalling over a legacy unprefixed Electron wakeup hook re-patches hook
   await installPlugin({ source, home: s.home, stop, platform: 'linux', execPath: '/usr/bin/node' });
   const customConfig = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
   assert.equal(customConfig['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command, wrapper);
+
+  const cleanEnv = { APPDATA: '', USERPROFILE: '' };
+  const winExe = 'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe';
+  staleConfig['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command =
+    `"${winExe}" "C:\\stale\\scripts\\external-worker-hook.mjs"`;
+  writeFileSync(staleHooksPath, JSON.stringify(staleConfig, null, 2) + '\n');
+  await installPlugin({ source, home: s.home, stop, platform: 'win32', env: cleanEnv, execPath: winExe });
+  const winRepairedBytes = readFileSync(join(s.paths.installed, 'hooks.json'));
+  const winRepairedConfig = JSON.parse(winRepairedBytes.toString('utf8'));
+  assert.equal(
+    winRepairedConfig['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command,
+    `set "ELECTRON_RUN_AS_NODE=1" && "${winExe}" "${scriptPath}"`
+  );
+  const winReceipt = JSON.parse(readFileSync(join(s.paths.installed, '.agy-install.json'), 'utf8'));
+  assert.equal(winReceipt.files.find(file => file.path === 'hooks.json').sha256, sha256(winRepairedBytes));
+
+  const winWrapper = '"C:\\tools\\custom-wrapper.exe" "C:\\stale\\scripts\\external-worker-hook.mjs"';
+  staleConfig['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command = winWrapper;
+  writeFileSync(staleHooksPath, JSON.stringify(staleConfig, null, 2) + '\n');
+  await installPlugin({
+    source, home: s.home, stop, platform: 'win32', env: cleanEnv,
+    execPath: 'C:\\Program Files\\nodejs\\node.exe'
+  });
+  const winCustomConfig = JSON.parse(readFileSync(join(s.paths.installed, 'hooks.json'), 'utf8'));
+  assert.equal(winCustomConfig['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command, winWrapper);
 });
 
 test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy updaters and stays idempotent', async t => {
-  for (const [platform, exe] of [
-    ['linux', '/opt/antigravity/antigravity'],
-    ['darwin', "/Applications/Antigravity.app/Contents/Frameworks/Antigravity's Helper.app/Contents/MacOS/Antigravity Helper"]
+  const cleanEnv = { APPDATA: '', USERPROFILE: '' };
+  for (const [platform, exe, initialNode] of [
+    ['linux', '/opt/antigravity/antigravity', '/usr/bin/node'],
+    ['darwin', "/Applications/Antigravity.app/Contents/Frameworks/Antigravity's Helper.app/Contents/MacOS/Antigravity Helper", '/usr/bin/node'],
+    ['win32', 'C:\\Users\\Alice\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe', 'C:\\Program Files\\nodejs\\node.exe'],
+    ['win32', 'C:\\Program Files\\Antigravity\\Antigravity.exe', 'C:\\Program Files\\nodejs\\node.exe']
   ]) {
-    await t.test(platform, async t => {
+    await t.test(`${platform}:${exe}`, async t => {
       const s = sandbox();
       t.after(s.clean);
-      await installPlugin({ bundle: original, home: s.home, stop, platform, execPath: '/usr/bin/node' });
+      await installPlugin({ bundle: original, home: s.home, stop, platform, env: cleanEnv, execPath: initialNode });
 
       const hooksPath = join(s.paths.installed, 'hooks.json');
       const scriptPath = join(s.paths.installed, 'scripts', 'external-worker-hook.mjs');
-      const quotedExe = `'${exe.replaceAll("'", "'\\''")}'`;
-      const quotedScript = `'${scriptPath.replaceAll("'", "'\\''")}'`;
+      const legacyCommand = platform === 'win32'
+        ? `"${exe}" "${scriptPath}"`
+        : `'${exe.replaceAll("'", "'\\''")}' '${scriptPath.replaceAll("'", "'\\''")}'`;
+      const expectedCommand = platform === 'win32'
+        ? `set "ELECTRON_RUN_AS_NODE=1" && ${legacyCommand}`
+        : `ELECTRON_RUN_AS_NODE=1 ${legacyCommand}`;
       const cfg = JSON.parse(readFileSync(hooksPath, 'utf8'));
-      cfg['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command = `${quotedExe} ${quotedScript}`;
+      cfg['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command = legacyCommand;
       writeFileSync(hooksPath, JSON.stringify(cfg, null, 2) + '\n');
 
       const repair = () => repairInstalledWakeupHook({ home: s.home, installDir: s.paths.installed, platform });
@@ -215,7 +283,7 @@ test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy u
       atomicJson(receiptPath, legacyReceipt);
       const first = repair();
       assert.equal(first.repaired, true);
-      assert.equal(first.command, `ELECTRON_RUN_AS_NODE=1 ${quotedExe} ${quotedScript}`);
+      assert.equal(first.command, expectedCommand);
 
       const repairedBytes = readFileSync(hooksPath);
       const repairedCfg = JSON.parse(repairedBytes.toString('utf8'));
@@ -237,7 +305,63 @@ test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy u
   assert.equal(healthy.repaired, false);
   assert.equal(healthy.reason, 'already-valid');
   assert.equal(repairInstalledWakeupHook({ installDir: resolve('.'), platform: 'linux' }).reason, 'source-destination');
-  assert.equal(repairInstalledWakeupHook({ installDir: s.paths.installed, platform: 'win32' }).reason, 'non-posix');
+  assert.equal(repairInstalledWakeupHook({ installDir: resolve('.'), platform: 'win32' }).reason, 'source-destination');
+
+  // Healthy Windows node.exe commands and custom wrappers must be left untouched.
+  const winHealthySandbox = sandbox();
+  t.after(winHealthySandbox.clean);
+  await installPlugin({
+    bundle: original, home: winHealthySandbox.home, stop, platform: 'win32',
+    env: cleanEnv, execPath: 'C:\\Program Files\\nodejs\\node.exe'
+  });
+  assert.deepEqual(
+    repairInstalledWakeupHook({ home: winHealthySandbox.home, installDir: winHealthySandbox.paths.installed, platform: 'win32' }),
+    { repaired: false, reason: 'already-valid' }
+  );
+  const winHooksPath = join(winHealthySandbox.paths.installed, 'hooks.json');
+  const winCfg = JSON.parse(readFileSync(winHooksPath, 'utf8'));
+  winCfg['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command =
+    `"C:\\tools\\custom-wrapper.exe" "${join(winHealthySandbox.paths.installed, 'scripts', 'external-worker-hook.mjs')}"`;
+  const winWrapperBytes = Buffer.from(JSON.stringify(winCfg, null, 2) + '\n', 'utf8');
+  writeFileSync(winHooksPath, winWrapperBytes);
+  const winReceiptPath = join(winHealthySandbox.paths.installed, '.agy-install.json');
+  const winReceipt = JSON.parse(readFileSync(winReceiptPath, 'utf8'));
+  winReceipt.files.find(file => file.path === 'hooks.json').sha256 = sha256(winWrapperBytes);
+  atomicJson(winReceiptPath, winReceipt);
+  assert.deepEqual(
+    repairInstalledWakeupHook({ home: winHealthySandbox.home, installDir: winHealthySandbox.paths.installed, platform: 'win32' }),
+    { repaired: false, reason: 'already-valid' }
+  );
+
+  // Windows relative-script fallback (when the install path contains '%') also heals idempotently.
+  const winPercentSandbox = sandbox('agy%hook-');
+  t.after(winPercentSandbox.clean);
+  await installPlugin({
+    bundle: original, home: winPercentSandbox.home, stop, platform: 'win32',
+    env: cleanEnv, execPath: 'C:\\Program Files\\nodejs\\node.exe'
+  });
+  const pctHooksPath = join(winPercentSandbox.paths.installed, 'hooks.json');
+  const pctCfg = JSON.parse(readFileSync(pctHooksPath, 'utf8'));
+  const winProgramExe = 'C:\\Program Files\\Antigravity\\Antigravity.exe';
+  pctCfg['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command =
+    `"${winProgramExe}" ./scripts/external-worker-hook.mjs`;
+  const pctBytes = Buffer.from(JSON.stringify(pctCfg, null, 2) + '\n', 'utf8');
+  writeFileSync(pctHooksPath, pctBytes);
+  const pctReceiptPath = join(winPercentSandbox.paths.installed, '.agy-install.json');
+  const pctReceipt = JSON.parse(readFileSync(pctReceiptPath, 'utf8'));
+  pctReceipt.files.find(file => file.path === 'hooks.json').sha256 = sha256(pctBytes);
+  atomicJson(pctReceiptPath, pctReceipt);
+  const pctFirst = repairInstalledWakeupHook({
+    home: winPercentSandbox.home, installDir: winPercentSandbox.paths.installed, platform: 'win32'
+  });
+  assert.deepEqual(pctFirst, {
+    repaired: true,
+    command: `set "ELECTRON_RUN_AS_NODE=1" && "${winProgramExe}" ./scripts/external-worker-hook.mjs`
+  });
+  assert.deepEqual(
+    repairInstalledWakeupHook({ home: winPercentSandbox.home, installDir: winPercentSandbox.paths.installed, platform: 'win32' }),
+    { repaired: false, reason: 'already-valid' }
+  );
 });
 
 test('install replaces obsolete files, preserves settings and other plugins, and records a usable backup',async()=>{
