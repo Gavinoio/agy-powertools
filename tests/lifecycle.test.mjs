@@ -362,6 +362,54 @@ test('repairInstalledWakeupHook heals unprefixed Electron commands from legacy u
     repairInstalledWakeupHook({ home: winPercentSandbox.home, installDir: winPercentSandbox.paths.installed, platform: 'win32' }),
     { repaired: false, reason: 'already-valid' }
   );
+
+  // Unquoted `set ELECTRON_RUN_AS_NODE=1 &&` leaks a trailing space into cmd.exe env and must be repaired.
+  const trailingSpaceSandbox = sandbox();
+  t.after(trailingSpaceSandbox.clean);
+  await installPlugin({
+    bundle: original, home: trailingSpaceSandbox.home, stop, platform: 'win32',
+    env: cleanEnv, execPath: 'C:\\Program Files\\nodejs\\node.exe'
+  });
+  const tsHooksPath = join(trailingSpaceSandbox.paths.installed, 'hooks.json');
+  const tsScriptPath = join(trailingSpaceSandbox.paths.installed, 'scripts', 'external-worker-hook.mjs');
+  const tsCfg = JSON.parse(readFileSync(tsHooksPath, 'utf8'));
+  tsCfg['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command =
+    `set ELECTRON_RUN_AS_NODE=1 && "${winProgramExe}" "${tsScriptPath}"`;
+  const tsBytes = Buffer.from(JSON.stringify(tsCfg, null, 2) + '\n', 'utf8');
+  writeFileSync(tsHooksPath, tsBytes);
+  const tsReceiptPath = join(trailingSpaceSandbox.paths.installed, '.agy-install.json');
+  const tsReceipt = JSON.parse(readFileSync(tsReceiptPath, 'utf8'));
+  tsReceipt.files.find(file => file.path === 'hooks.json').sha256 = sha256(tsBytes);
+  atomicJson(tsReceiptPath, tsReceipt);
+  assert.deepEqual(
+    repairInstalledWakeupHook({ home: trailingSpaceSandbox.home, installDir: trailingSpaceSandbox.paths.installed, platform: 'win32' }),
+    { repaired: true, command: `set "ELECTRON_RUN_AS_NODE=1" && "${winProgramExe}" "${tsScriptPath}"` }
+  );
+
+  // An Electron command pointing at a foreign directory's same-named script is treated as unmanaged.
+  tsCfg['agy-powertools/external-wakeup'].PreToolUse[0].hooks[0].command =
+    `"${winProgramExe}" "C:\\other-plugin\\scripts\\external-worker-hook.mjs"`;
+  const foreignBytes = Buffer.from(JSON.stringify(tsCfg, null, 2) + '\n', 'utf8');
+  writeFileSync(tsHooksPath, foreignBytes);
+  tsReceipt.files.find(file => file.path === 'hooks.json').sha256 = sha256(foreignBytes);
+  atomicJson(tsReceiptPath, tsReceipt);
+  assert.deepEqual(
+    repairInstalledWakeupHook({ home: trailingSpaceSandbox.home, installDir: trailingSpaceSandbox.paths.installed, platform: 'win32' }),
+    { repaired: false, reason: 'unmanaged' }
+  );
+});
+
+test('Windows generated wakeup hook command executes cleanly in cmd.exe with exact ELECTRON_RUN_AS_NODE=1', { skip: process.platform !== 'win32' }, async t => {
+  const s = sandbox('agy space hook-');
+  t.after(s.clean);
+  const probeDir = join(s.root, 'probe dir');
+  mkdirSync(probeDir, { recursive: true });
+  const probeScript = join(probeDir, 'echo-env.mjs');
+  writeFileSync(probeScript, 'process.stdout.write(JSON.stringify({ v: process.env.ELECTRON_RUN_AS_NODE, arg: process.argv[2] || "" }));\n');
+  const cmdLine = `set "ELECTRON_RUN_AS_NODE=1" && "${process.execPath}" "${probeScript}" ok-arg`;
+  const run = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmdLine], { encoding: 'utf8', windowsVerbatimArguments: true });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), { v: '1', arg: 'ok-arg' });
 });
 
 test('install replaces obsolete files, preserves settings and other plugins, and records a usable backup',async()=>{
