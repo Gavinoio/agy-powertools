@@ -784,6 +784,169 @@ test('Windows real .lnk integration: WScript.Shell properties, configureLauncher
   }
 });
 
+test('configureLaunchers & restoreLaunchers scan redirected desktop, public, startup, and StartMenu shortcuts and report failures (#547)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-win-scan-547-'));
+  try {
+    const home = join(root, 'home');
+    const dataDir = join(root, 'data');
+    const appData = join(home, 'AppData', 'Roaming');
+    const publicDir = join(root, 'Public');
+    const programData = join(root, 'ProgramData');
+    const redirectedDesktop = join(root, 'RedirectedDesktop');
+    const startMenuDir = join(appData, 'Microsoft', 'Windows', 'Start Menu', 'Programs');
+    const startupDir = join(startMenuDir, 'Startup');
+    const pinnedStartMenuDir = join(appData, 'Microsoft', 'Internet Explorer', 'Quick Launch', 'User Pinned', 'StartMenu');
+    const publicDesktopDir = join(publicDir, 'Desktop');
+    const commonProgramsDir = join(programData, 'Microsoft', 'Windows', 'Start Menu', 'Programs');
+    const commonStartupDir = join(commonProgramsDir, 'Startup');
+
+    for (const dir of [
+      join(home, 'Desktop'),
+      redirectedDesktop,
+      startMenuDir,
+      startupDir,
+      pinnedStartMenuDir,
+      publicDesktopDir,
+      commonProgramsDir,
+      commonStartupDir,
+      dataDir
+    ]) {
+      mkdirSync(dir, { recursive: true });
+    }
+
+    const startMenuLnk = join(startMenuDir, 'Antigravity.lnk');
+    const startupLnk = join(startupDir, 'Antigravity.lnk');
+    const pinnedStartLnk = join(pinnedStartMenuDir, 'Antigravity.lnk');
+    const publicDesktopLnk = join(publicDesktopDir, 'Antigravity.lnk');
+    const commonProgLnk = join(commonProgramsDir, 'Antigravity.lnk');
+    const commonStartupLnk = join(commonStartupDir, 'Antigravity.lnk');
+    const redirectedLnk = join(redirectedDesktop, 'Antigravity.lnk');
+
+    for (const lnk of [
+      startMenuLnk,
+      startupLnk,
+      pinnedStartLnk,
+      publicDesktopLnk,
+      commonProgLnk,
+      commonStartupLnk,
+      redirectedLnk
+    ]) {
+      writeFileSync(lnk, Buffer.from('Antigravity.exe', 'utf16le'));
+    }
+
+    const env = {
+      APPDATA: appData,
+      PUBLIC: publicDir,
+      PROGRAMDATA: programData
+    };
+    const psCalls = [];
+    const cfgRes = configureLaunchers({
+      home,
+      dataDir,
+      platform: 'win32',
+      sandbox: false,
+      env,
+      runPowerShell: (script, psEnv) => {
+        psCalls.push({ script, psEnv });
+        if (script.includes('GetFolderPath("Desktop")')) {
+          assert.match(script, /ConvertTo-Json -Compress -InputObject @\(/);
+          assert.match(script, /CommonDesktopDirectory/);
+          assert.match(script, /CommonPrograms/);
+          assert.match(script, /CommonStartup/);
+          // Simulate PowerShell 5.1 returning a bare JSON string for a single-element result
+          return JSON.stringify(redirectedDesktop);
+        }
+        const candidates = JSON.parse(psEnv.AGY_LNK_LIST);
+        const changed = candidates.filter(p => p !== commonDesktopBlocked(p));
+        const failed = candidates.filter(p => p === commonDesktopBlocked(p));
+        return JSON.stringify({ changed, failed });
+      }
+    });
+
+    function commonDesktopBlocked(p) {
+      return p === publicDesktopLnk ? p : '';
+    }
+
+    assert.equal(psCalls.length, 2, 'must query Shell Folders even when home\\Desktop is empty and Start Menu has Antigravity.lnk');
+    const patchedTargets = JSON.parse(psCalls[1].psEnv.AGY_LNK_LIST);
+    for (const expected of [
+      startMenuLnk,
+      startupLnk,
+      pinnedStartLnk,
+      publicDesktopLnk,
+      commonProgLnk,
+      commonStartupLnk,
+      redirectedLnk
+    ]) {
+      assert.ok(patchedTargets.includes(expected), `expected candidate ${expected}`);
+    }
+    assert.deepEqual(cfgRes.failed, [publicDesktopLnk]);
+    assert.equal(cfgRes.updated.includes(publicDesktopLnk), false);
+    assert.ok(cfgRes.updated.includes(redirectedLnk));
+    assert.ok(cfgRes.updated.includes(startupLnk));
+    assert.ok(cfgRes.updated.includes(pinnedStartLnk));
+    assert.ok(cfgRes.updated.includes(commonProgLnk));
+    assert.ok(cfgRes.updated.includes(commonStartupLnk));
+
+    // Legacy array JSON response from PowerShell remains supported, and restoreLaunchers handles single-string JSON
+    for (const lnk of patchedTargets) {
+      writeFileSync(lnk, Buffer.from('Antigravity.exe --remote-debugging-port=0', 'utf16le'));
+    }
+    const restoreRes = restoreLaunchers({
+      home,
+      dataDir,
+      platform: 'win32',
+      sandbox: false,
+      env,
+      runPowerShell: script => (script.includes('GetFolderPath("Desktop")') ? JSON.stringify(redirectedDesktop) : JSON.stringify(redirectedLnk))
+    });
+    assert.deepEqual(restoreRes.restored, [redirectedLnk]);
+
+    // WSL branch scans CommonDesktopDirectory, CommonPrograms, Startup, CommonStartup, and User Pinned StartMenu
+    const wslCalls = [];
+    const wslCfg = configureLaunchers({
+      home,
+      dataDir,
+      platform: 'linux',
+      wsl: true,
+      sandbox: true,
+      env: { WSL_DISTRO_NAME: 'Ubuntu' },
+      runPowerShell: script => {
+        wslCalls.push(script);
+        assert.match(script, /CommonDesktopDirectory/);
+        assert.match(script, /CommonPrograms/);
+        assert.match(script, /Startup/);
+        assert.match(script, /CommonStartup/);
+        assert.match(script, /User Pinned\\StartMenu/);
+        return JSON.stringify(['C:\\Users\\dev\\Desktop\\Antigravity.lnk']);
+      }
+    });
+    assert.equal(wslCalls.length, 1);
+    assert.deepEqual(wslCfg.updated, ['C:\\Users\\dev\\Desktop\\Antigravity.lnk']);
+    assert.equal(wslCfg.failed, undefined);
+
+    const wslRestoreCalls = [];
+    const wslRestored = restoreLaunchers({
+      home,
+      dataDir,
+      platform: 'linux',
+      wsl: true,
+      sandbox: true,
+      env: { WSL_DISTRO_NAME: 'Ubuntu' },
+      runPowerShell: script => {
+        wslRestoreCalls.push(script);
+        assert.match(script, /CommonDesktopDirectory/);
+        assert.match(script, /User Pinned\\StartMenu/);
+        return JSON.stringify('C:\\Users\\dev\\Desktop\\Antigravity.lnk');
+      }
+    });
+    assert.equal(wslRestoreCalls.length, 1);
+    assert.deepEqual(wslRestored.restored, ['C:\\Users\\dev\\Desktop\\Antigravity.lnk']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Windows direct launcher source and tests contain zero middle dots and zero hardcoded local paths', () => {
   const files = [
     join('scripts', 'launch-windows.mjs'),
