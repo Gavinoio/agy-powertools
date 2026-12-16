@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync
 } from 'node:fs';
@@ -1009,7 +1010,7 @@ test('Shell Folders failures retain diagnostics, allow standard scans and can be
 
 for (const wsl of [false, true]) {
   test((wsl ? 'WSL' : 'Windows') + ' restores only flags added by Powertools', { skip: process.platform !== 'win32' }, () => {
-    const home = mkdtempSync(join(tmpdir(), 'agy-ownership-'));
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'agy-ownership-')));
     try {
       const desktop = join(home, 'Public', 'Desktop');
       mkdirSync(desktop, { recursive: true });
