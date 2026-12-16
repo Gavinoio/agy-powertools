@@ -784,7 +784,7 @@ test('Windows real .lnk integration: WScript.Shell properties, configureLauncher
   }
 });
 
-test('configureLaunchers & restoreLaunchers scan redirected desktop, public, startup, and StartMenu shortcuts and report failures (#547)', () => {
+test('configureLaunchers scans redirected desktop, public, startup, and StartMenu shortcuts and reports failures (#547)', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-win-scan-547-'));
   try {
     const home = join(root, 'home');
@@ -935,8 +935,8 @@ test('configureLaunchers & restoreLaunchers scan redirected desktop, public, sta
       env: { WSL_DISTRO_NAME: 'Ubuntu' },
       runPowerShell: script => {
         wslRestoreCalls.push(script);
-        assert.match(script, /CommonDesktopDirectory/);
-        assert.match(script, /User Pinned\\StartMenu/);
+        assert.doesNotMatch(script, /GetFolderPath|Get-ChildItem/);
+        assert.match(script, /AGY_LNK_LIST/);
         return JSON.stringify('C:\\Users\\dev\\Desktop\\Antigravity.lnk');
       }
     });
@@ -944,6 +944,151 @@ test('configureLaunchers & restoreLaunchers scan redirected desktop, public, sta
     assert.deepEqual(wslRestored.restored, ['C:\\Users\\dev\\Desktop\\Antigravity.lnk']);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('stale Desktop shortcuts do not hide redirected Desktop or Startup, and only folder paths are cached', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-folders-'));
+  try {
+    const dirs = ['Desktop', 'RedirectedDesktop', 'RedirectedStartup'].map(name => join(home, name));
+    const files = dirs.map(dir => {
+      mkdirSync(dir);
+      const file = join(dir, 'Antigravity.lnk');
+      writeFileSync(file, 'Antigravity.exe');
+      return file;
+    });
+    let queries = 0;
+    const options = {
+      home, dataDir: home, platform: 'win32', sandbox: false, env: {},
+      runPowerShell(script, env, keys, options) {
+        if (env.AGY_LNK_LIST) return env.AGY_LNK_LIST;
+        queries++;
+        assert.equal(options.timeout, 5000);
+        assert.match(script, /GetFolderPath\("Startup"\)/);
+        return JSON.stringify(dirs.slice(1));
+      }
+    };
+    assert.deepEqual(configureLaunchers(options).updated, files);
+    for (const file of files) writeFileSync(file, 'Antigravity.exe --remote-debugging-port=0');
+    const added = join(dirs[2], 'New.lnk');
+    writeFileSync(added, 'Antigravity.exe');
+    assert.deepEqual(configureLaunchers(options).updated, [added]);
+    assert.equal(queries, 1);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Shell Folders failures retain diagnostics, allow standard scans and can be retried', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-discovery-'));
+  try {
+    mkdirSync(join(home, 'Desktop'));
+    const file = join(home, 'Desktop', 'Antigravity.lnk');
+    writeFileSync(file, 'Antigravity.exe');
+    let queries = 0;
+    const options = {
+      home, dataDir: home, platform: 'win32', sandbox: false, env: {},
+      runPowerShell(script, env) {
+        if (env.AGY_LNK_LIST) return env.AGY_LNK_LIST;
+        queries++;
+        if (queries === 1) throw new Error('spawnSync powershell.exe ETIMEDOUT');
+        if (queries === 2) return '{';
+        return '[]';
+      }
+    };
+    const first = configureLaunchers(options);
+    assert.match(first.discoveryError, /ETIMEDOUT/);
+    assert.deepEqual(first.updated, [file]);
+    assert.match(configureLaunchers(options).discoveryError, /JSON/i);
+    assert.equal(configureLaunchers(options).discoveryError, undefined);
+    assert.equal(queries, 3);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+for (const wsl of [false, true]) {
+  test((wsl ? 'WSL' : 'Windows') + ' restores only flags added by Powertools', { skip: process.platform !== 'win32' }, () => {
+    const home = mkdtempSync(join(tmpdir(), 'agy-ownership-'));
+    try {
+      const desktop = join(home, 'Public', 'Desktop');
+      mkdirSync(desktop, { recursive: true });
+      const admin = join(desktop, 'Admin.lnk');
+      const managed = join(desktop, 'Managed.lnk');
+      const exe = join(home, 'Antigravity.exe');
+      writeFileSync(exe, '');
+      const env = { PUBLIC: join(home, 'Public'), AGY_TEST_DIR: desktop, ADMIN_LINK: admin, USER_LINK: managed, TEST_EXE: exe };
+      function run(script, vars = env) {
+        const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+          env: { ...process.env, ...vars }, encoding: 'utf8', windowsHide: true, timeout: 15000
+        });
+        assert.equal(result.status, 0, result.error?.message || result.stderr);
+        return result.stdout.trim();
+      }
+      run([
+        '$ws = New-Object -ComObject WScript.Shell',
+        '$s = $ws.CreateShortcut($env:ADMIN_LINK)',
+        '$s.TargetPath = $env:TEST_EXE',
+        '$s.Arguments = "--admin --remote-debugging-port=0"',
+        '$s.Save()',
+        '$s = $ws.CreateShortcut($env:USER_LINK)',
+        '$s.TargetPath = $env:TEST_EXE',
+        '$s.Arguments = "--keep"',
+        '$s.Save()'
+      ].join('\n'));
+      const original = readFileSync(admin);
+      const options = {
+        home, dataDir: home, platform: wsl ? 'linux' : 'win32', wsl, sandbox: wsl, env,
+        runPowerShell(script, vars, keys) {
+          if (vars.AGY_LNK_LIST) {
+            assert.deepEqual(JSON.parse(vars.AGY_LNK_LIST), [managed]);
+            assert.doesNotMatch(script, /Get-ChildItem|GetFolderPath/);
+            if (wsl) assert.deepEqual(keys, ['AGY_LNK_LIST']);
+          } else if (!wsl) return '[]';
+          else {
+            // Restrict the WSL discovery script to this fixture before executing it on Windows.
+            script = script.replace(/^\$dirs = .*$/m, '$dirs = @($env:AGY_TEST_DIR)');
+            assert.doesNotMatch(script, /CommonDesktopDirectory/);
+          }
+          return run(script, vars);
+        }
+      };
+      assert.deepEqual(configureLaunchers(options).updated, [managed]);
+      assert.deepEqual(configureLaunchers(options).updated, []);
+      const state = JSON.parse(readFileSync(join(home, 'launcher-state.json'), 'utf8'));
+      assert.deepEqual(state.managedShortcuts, [managed]);
+      assert.deepEqual(readFileSync(admin), original);
+      assert.deepEqual(restoreLaunchers(options).restored, [managed]);
+      assert.equal(run('(New-Object -ComObject WScript.Shell).CreateShortcut($env:USER_LINK).Arguments'), '--keep');
+      assert.deepEqual(readFileSync(admin), original);
+      assert.deepEqual(restoreLaunchers(options).restored, []);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+}
+
+test('legacy records are restored only when managedShortcuts is absent', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-legacy-'));
+  try {
+    const file = join(home, 'Antigravity.lnk');
+    writeFileSync(file, 'Antigravity.exe --remote-debugging-port=0');
+    for (const wsl of [false, true]) {
+      const options = {
+        home, dataDir: home, platform: wsl ? 'linux' : 'win32', wsl, sandbox: true,
+        runPowerShell(script, env) {
+          assert.doesNotMatch(script, /Get-ChildItem|GetFolderPath/);
+          return env.AGY_LNK_LIST;
+        }
+      };
+      const state = join(home, 'launcher-state.json');
+      writeFileSync(state, JSON.stringify({ shortcuts: [file] }));
+      assert.deepEqual(restoreLaunchers(options).restored, [file]);
+      writeFileSync(state, JSON.stringify({ shortcuts: [file], managedShortcuts: [] }));
+      assert.deepEqual(restoreLaunchers(options).restored, []);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
