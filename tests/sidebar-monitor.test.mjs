@@ -4826,3 +4826,145 @@ test('sidebarPinnedProject clamps long project names, protects bare-text icon co
     );
   }
 });
+
+test('Issue #627: sidebar rows show external worker badges cleanly and integrate with RunningGroup, beam, and hover preview', async t => {
+  const { window } = new JSDOM(`
+    <nav>
+      <div class="agy-sidebar-row flex items-center" data-testid="conversation-row-sidebar" data-cascade-id="conv-ext">
+        <a href="/c/conv-ext"><span class="truncate">External Task Chat</span></a>
+        <button type="button" aria-label="More options">...</button>
+      </div>
+      <div class="agy-sidebar-row flex items-center" data-testid="conversation-row-sidebar" data-cascade-id="conv-idle">
+        <a href="/c/conv-idle"><span class="truncate">Idle Chat</span></a>
+        <button type="button" aria-label="More options">...</button>
+      </div>
+    </nav>
+  `);
+  const { document } = window;
+
+  let opts = {
+    enabled: true,
+    externalSubagents: true,
+    sidebarRunningBeam: false,
+    sidebarRunningGroup: false,
+    language: 'en'
+  };
+  let extSnapshot = {
+    active: [
+      { sessionId: 's1', parentConversationId: 'conv-ext', status: 'running', role: 'Codex Reviewer', updatedAt: 4000 },
+      { sessionId: 's2', parentConversationId: 'conv-ext', status: 'running', role: 'Lint Worker', pendingQuestion: { id: 'pq1' }, updatedAt: 5000 }
+    ]
+  };
+  const React = {
+    createElement: (type, props, ...children) => {
+      const flat = children.flat(Infinity).filter(ch => ch !== null && ch !== undefined && ch !== false);
+      if (typeof type === 'function') return type({ ...(props || {}), children: flat });
+      return { type, props: props || {}, children: flat };
+    },
+    Fragment: ({ children }) => children,
+    useSyncExternalStore: (_, getSnap) => getSnap(),
+    useState: init => [typeof init === 'function' ? init() : init, () => {}],
+    useEffect: () => {}
+  };
+  const hostSetTimeout = setTimeout;
+  const hostClearTimeout = clearTimeout;
+  const context = vm.createContext({
+    document,
+    window,
+    React,
+    setTimeout: (fn, ms) => (ms === 150 ? (fn(), 1) : hostSetTimeout(fn, ms)),
+    clearTimeout: hostClearTimeout
+  });
+  vm.runInContext(monitorSrc, context);
+  const { findNativeSpinners } = context.__agySidebarMonitorHelpers;
+
+  const monitor = context.__agySidebarMonitor({
+    document,
+    window,
+    React,
+    options: () => opts,
+    externalWorkers: () => extSnapshot,
+    currentId: () => 'conv-idle',
+    adapter: {
+      runningConversations: () => [],
+      unreadConversations: () => [],
+      conversationDirectory: () => ({
+        byId: {
+          'conv-ext': { title: 'External Task Chat', projectName: 'agy-powertools', updatedAtMs: 4500 }
+        }
+      })
+    }
+  });
+  t.after(() => {
+    monitor.dispose();
+    window.close();
+  });
+
+  monitor.sync();
+
+  const rowExt = document.querySelector('[data-cascade-id="conv-ext"]');
+  const origMatches = rowExt.matches.bind(rowExt);
+  rowExt.matches = sel => (sel === ':hover' ? true : origMatches(sel));
+  rowExt.getBoundingClientRect = () => ({ left: 8, right: 244, top: 40, bottom: 72, width: 236, height: 32 });
+  const rowIdle = document.querySelector('[data-cascade-id="conv-idle"]');
+  const actionBtn = rowExt.querySelector('button[aria-label="More options"]');
+  const badge = rowExt.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]');
+  assert.ok(badge);
+  assert.equal(badge.getAttribute('data-tone'), 'waiting');
+  assert.equal(badge.getAttribute('data-count'), '2');
+  assert.equal(rowExt.getAttribute('data-agy-sb-ext-running'), 'true');
+  assert.equal(rowIdle.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]'), null);
+  assert.ok([...rowExt.children].indexOf(badge) < [...rowExt.children].indexOf(actionBtn));
+  assert.equal(findNativeSpinners(rowExt).length, 0);
+
+  // Enable RunningGroup and beam without pendingQuestion
+  extSnapshot = {
+    active: [
+      { sessionId: 's1', parentConversationId: 'conv-ext', status: 'running', role: 'Codex Reviewer', updatedAt: 6000 }
+    ]
+  };
+  opts = {
+    ...opts,
+    sidebarRunningGroup: true,
+    sidebarRunningBeam: true
+  };
+  monitor.sync();
+
+  assert.equal(rowExt.getAttribute('data-agy-sb-running'), 'true');
+  assert.equal(rowExt.getAttribute('data-agy-sb-state'), 'external');
+  assert.equal(badge.getAttribute('data-tone'), 'running');
+
+  const groupTree = monitor.RunningGroup();
+  const findNodes = (node, pred, out = []) => {
+    if (!node) return out;
+    if (Array.isArray(node)) {
+      for (const item of node) findNodes(item, pred, out);
+      return out;
+    }
+    if (typeof node === 'object') {
+      if (pred(node)) out.push(node);
+      if (Array.isArray(node.children)) findNodes(node.children, pred, out);
+    }
+    return out;
+  };
+  const extBadges = findNodes(groupTree, n => n.props?.['data-testid'] === 'agy-run-badge-external');
+  assert.equal(extBadges.length, 1);
+  assert.equal(extBadges[0].children.join(''), 'External bg');
+  assert.equal(findNodes(groupTree, n => n.props?.['data-testid'] === 'agy-run-indicator-running').length, 0);
+
+  // Hovering native row opens hover card with background external subagent status
+  const link = rowExt.querySelector('a[href="/c/conv-ext"]');
+  link.dispatchEvent(new window.MouseEvent('pointerover', { bubbles: true }));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const hoverCard = document.querySelector('[data-testid="agy-sidebar-hover-card"]');
+  assert.ok(hoverCard);
+  assert.equal(hoverCard.getAttribute('data-open'), 'true');
+  assert.ok(hoverCard.textContent.includes('External subagents running in background'));
+
+  // Clearing workers removes badge, beam, and restores clean row state
+  extSnapshot = { active: [] };
+  monitor.sync();
+  assert.equal(rowExt.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]'), null);
+  assert.equal(rowExt.getAttribute('data-agy-sb-ext-running'), null);
+  assert.equal(rowExt.getAttribute('data-agy-sb-running'), null);
+});
