@@ -489,4 +489,62 @@ test('native-ui.js wires global external worker polling and passes snapshot to s
   assert.match(uiSrc, /externalWorkers:\s*\(\)\s*=>\s*externalWorkersSnapshot/);
   assert.match(uiSrc, /if\s*\(options\.enabled\s*&&\s*options\.externalSubagents\)\s*void\s*refreshGlobalExternalWorkers\(false\)/);
   assert.match(uiSrc, /request\('external\.workers\.status',\s*\{\},\s*10000\)/);
+  assert.match(uiSrc, /String\(w\.pendingQuestion\.id\s*\|\|\s*''\)\.trim\(\)\s*\|\|\s*'pending'/);
+});
+
+test('pendingQuestion without id transitions badge to waiting and detached insertBefore target never throws', () => {
+  const { document, body, createEl } = createMockDom();
+  const row = createEl('div');
+  row.className = 'agy-sidebar-row flex items-center';
+  row.setAttribute('data-testid', 'conversation-row-sidebar');
+  row.setAttribute('data-cascade-id', 'conv-pq');
+  const link = createEl('a');
+  link.setAttribute('href', '/c/conv-pq');
+  row.append(link);
+  // Push a button whose parentNode !== row to simulate a stale React child
+  const staleBtn = createEl('button');
+  staleBtn.parentNode = null;
+  row.children.push(staleBtn);
+  const origInsertBefore = row.insertBefore.bind(row);
+  row.insertBefore = (node, ref) => {
+    if (ref && ref.parentNode !== row) throw new Error('NotFoundError: ref is not a child of row');
+    return origInsertBefore(node, ref);
+  };
+  body.append(row);
+
+  let extSnapshot = {
+    active: [
+      { sessionId: 's1', parentConversationId: 'conv-pq', status: 'running', role: 'Helper', updatedAt: 1000 }
+    ]
+  };
+  const context = vm.createContext({ document, setTimeout, clearTimeout });
+  vm.runInContext(monitorSrc, context);
+  const monitor = context.__agySidebarMonitor({
+    document,
+    options: () => ({ enabled: true, externalSubagents: true, sidebarRunningBeam: false, sidebarRunningGroup: false, language: 'en' }),
+    externalWorkers: () => extSnapshot,
+    currentId: () => 'conv-other',
+    adapter: {}
+  });
+
+  assert.doesNotThrow(() => monitor.sync());
+  let badge = row.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]');
+  assert.ok(badge);
+  assert.equal(badge.getAttribute('data-tone'), 'running');
+
+  // Transition to pendingQuestion without an id field
+  extSnapshot = {
+    active: [
+      { sessionId: 's1', parentConversationId: 'conv-pq', status: 'running', role: 'Helper', pendingQuestion: { prompt: 'Proceed?' }, updatedAt: 2000 }
+    ]
+  };
+  monitor.sync();
+  badge = row.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]');
+  assert.ok(badge);
+  assert.equal(badge.getAttribute('data-tone'), 'waiting');
+  assert.equal(row.getAttribute('data-agy-sb-ext-waiting'), 'true');
+
+  monitor.dispose();
+  assert.equal(row.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]'), null);
+  assert.equal(row.getAttribute('data-agy-sb-ext-running'), null);
 });

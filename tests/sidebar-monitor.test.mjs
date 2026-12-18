@@ -4968,3 +4968,94 @@ test('Issue #627: sidebar rows show external worker badges cleanly and integrate
   assert.equal(rowExt.getAttribute('data-agy-sb-ext-running'), null);
   assert.equal(rowExt.getAttribute('data-agy-sb-running'), null);
 });
+
+test('PR #746: applyExternalRowBadge safely handles detached/re-rendered children, insertBefore mismatch, and forced dispose cleanup', t => {
+  const { window } = new JSDOM(`
+    <nav>
+      <div id="row-empty" class="agy-sidebar-row" data-testid="conversation-row-sidebar" data-cascade-id="conv-empty"></div>
+      <div id="row-stale-before" class="agy-sidebar-row" data-testid="conversation-row-sidebar" data-cascade-id="conv-stale">
+        <a href="/c/conv-stale"><span>Stale Child Row</span></a>
+      </div>
+      <div id="row-rerender" class="agy-sidebar-row" data-testid="conversation-row-sidebar" data-cascade-id="conv-rerender">
+        <a href="/c/conv-rerender"><span>Rerender Row</span></a>
+      </div>
+    </nav>
+  `);
+  const { document } = window;
+  const rowEmpty = document.getElementById('row-empty');
+  const rowStale = document.getElementById('row-stale-before');
+  const rowRerender = document.getElementById('row-rerender');
+
+  // Simulate a stale/detached button exposed via row.children where before.parentNode !== row
+  const detachedBtn = document.createElement('button');
+  detachedBtn.setAttribute('aria-label', 'More options');
+  const linkStale = rowStale.querySelector('a');
+  Object.defineProperty(rowStale, 'children', {
+    configurable: true,
+    get: () => [linkStale, detachedBtn]
+  });
+
+  let extSnapshot = {
+    active: [
+      { sessionId: 's1', parentConversationId: 'conv-empty', status: 'running', pendingQuestion: { prompt: 'Proceed?' } },
+      { sessionId: 's2', parentConversationId: 'conv-stale', status: 'running', role: 'Helper' },
+      { sessionId: 's3', parentConversationId: 'conv-rerender', status: 'running', role: 'Reviewer' }
+    ]
+  };
+  const opts = {
+    enabled: true,
+    externalSubagents: true,
+    sidebarRunningBeam: false,
+    sidebarRunningGroup: false,
+    language: 'en'
+  };
+  const context = vm.createContext({ document, window, setTimeout, clearTimeout });
+  vm.runInContext(monitorSrc, context);
+  const monitor = context.__agySidebarMonitor({
+    document,
+    window,
+    options: () => opts,
+    externalWorkers: () => extSnapshot,
+    currentId: () => 'conv-other',
+    adapter: {}
+  });
+  t.after(() => {
+    monitor.dispose();
+    window.close();
+  });
+
+  // Must not throw even though rowStale has detachedBtn with parentNode !== rowStale
+  assert.doesNotThrow(() => monitor.sync());
+
+  // Empty row receives waiting badge (pendingQuestion without id)
+  const emptyBadge = rowEmpty.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]');
+  assert.ok(emptyBadge);
+  assert.equal(emptyBadge.getAttribute('data-tone'), 'waiting');
+  assert.equal(rowEmpty.getAttribute('data-agy-sb-ext-waiting'), 'true');
+
+  // Stale-before row fell back cleanly to appending badge without throwing NotFoundError
+  const staleBadge = rowStale.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]');
+  assert.ok(staleBadge);
+  assert.equal(staleBadge.parentNode, rowStale);
+
+  // Simulate React re-render adding an action button after the badge + a duplicate stale badge
+  const lateBtn = document.createElement('button');
+  lateBtn.setAttribute('aria-label', 'More options');
+  rowRerender.insertBefore(lateBtn, rowRerender.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]'));
+  const dupBadge = document.createElement('span');
+  dupBadge.setAttribute('data-agy-powertools-root', 'sidebar-ext-badge');
+  rowRerender.appendChild(dupBadge);
+  monitor.sync();
+  const rerenderBadges = rowRerender.querySelectorAll('[data-agy-powertools-root="sidebar-ext-badge"]');
+  assert.equal(rerenderBadges.length, 1);
+  assert.equal(rerenderBadges[0].nextSibling, lateBtn);
+
+  // Dispose cleans up all rows and attributes cleanly
+  monitor.dispose();
+  for (const row of [rowEmpty, rowStale, rowRerender]) {
+    assert.equal(row.querySelector('[data-agy-powertools-root="sidebar-ext-badge"]'), null);
+    assert.equal(row.getAttribute('data-agy-sb-ext-running'), null);
+    assert.equal(row.getAttribute('data-agy-sb-ext-waiting'), null);
+    assert.equal(row.getAttribute('data-agy-sb-ext-count'), null);
+  }
+});
